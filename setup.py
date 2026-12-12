@@ -70,7 +70,9 @@ INSTALL_REQUIRES = ['colorama',
                     'netifaces',
                     'tqdm',
                     'scapy',
-                    'terminaltables'
+                    'terminaltables',
+                    'cryptography',
+                    'bleak'        # BLE discovery/enumeration/auditing
                     ]
 
 CMDCLASS = { 'clean': CleanCommand }

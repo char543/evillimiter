@@ -18,10 +18,13 @@ from evillimiter.networking.limit import create_limiter, Direction
 from evillimiter.common.globals import DOH_RESOLVER_IPS, DOH_CANARY_DOMAINS, CAPTIVE_CHECK_DOMAINS
 from evillimiter.networking.spoof import ARPSpoofer
 from evillimiter.networking.ndp_spoof import NDPSpoofer
+from evillimiter.networking.dhcpv6_spoof import DHCPv6Spoofer
 from evillimiter.networking.dns_inject import DNSInjector
 from evillimiter.networking.scan import HostScanner
+from evillimiter.networking.fingerprint import DeviceFingerprinter, type_label
 from evillimiter.networking.monitor import BandwidthMonitor
 from evillimiter.networking.watch import HostWatcher
+from evillimiter.networking.bluetooth import BluetoothManager, BleakUnavailable
 
 
 class MainMenu(CommandMenu):
@@ -35,6 +38,11 @@ class MainMenu(CommandMenu):
 
         scan_parser = self.parser.add_subparser('scan', self._scan_handler)
         scan_parser.add_parameterized_flag('--range', 'iprange')
+
+        fingerprint_parser = self.parser.add_subparser('fingerprint', self._fingerprint_handler)
+        fingerprint_parser.add_parameter('id')
+        fingerprint_parser.add_parameterized_flag('--duration', 'duration')
+        fingerprint_parser.add_flag('--no-ports', 'no_ports')
 
         limit_parser = self.parser.add_subparser('limit', self._limit_handler)
         limit_parser.add_parameter('id')
@@ -79,6 +87,24 @@ class MainMenu(CommandMenu):
         redirect_parser.add_flag('--lockdown', 'lockdown')
         redirect_parser.add_flag('--mitm', 'mitm')
 
+        # bluetooth (BLE) auditing, under both the full name and the 'bt' alias
+        for identifier in ('bluetooth', 'bt'):
+            bt_parser = self.parser.add_subparser(identifier, self._bluetooth_handler)
+            bt_scan_parser = bt_parser.add_subparser('scan', self._bt_scan_handler)
+            bt_scan_parser.add_parameterized_flag('--duration', 'duration')
+            bt_devices_parser = bt_parser.add_subparser('devices', self._bt_devices_handler)
+            bt_devices_parser.add_flag('--force', 'force')
+            bt_enum_parser = bt_parser.add_subparser('enum', self._bt_enum_handler)
+            bt_enum_parser.add_parameter('id')
+            bt_enum_parser.add_flag('--read', 'read')
+            bt_write_parser = bt_parser.add_subparser('write', self._bt_write_handler)
+            bt_write_parser.add_parameter('id')
+            bt_write_parser.add_parameter('char')
+            bt_write_parser.add_parameter('value')
+            bt_write_parser.add_flag('--text', 'text')
+            bt_write_parser.add_flag('--no-response', 'no_response')
+            bt_parser.add_subparser('info', self._bt_info_handler)
+
         self.parser.add_subparser('help', self._help_handler)
         self.parser.add_subparser('?', self._help_handler)
 
@@ -95,14 +121,18 @@ class MainMenu(CommandMenu):
         self.iprange = list(netaddr.IPNetwork('{}/{}'.format(self.gateway_ip, self.netmask)))
 
         self.host_scanner = HostScanner(self.interface, self.iprange)
+        self.fingerprinter = DeviceFingerprinter(self.interface)
         self.arp_spoofer = ARPSpoofer(self.interface, self.gateway_ip, self.gateway_mac)
         gateway_ipv6, gateway_mac6 = netutils.get_gateway_ipv6(self.interface)
         self.ndp_spoofer = NDPSpoofer(self.interface, gateway_ipv6, gateway_mac6, self.arp_spoofer.our_mac)
+        self.dhcpv6_spoofer = DHCPv6Spoofer(self.interface, self.arp_spoofer.our_mac)
         self.dns_injector = DNSInjector(self.interface)
         self.mitm_proxy = None  # lazily started by redirect --mitm
         self.limiter = create_limiter(self.interface)
         self.bandwidth_monitor = BandwidthMonitor(self.interface, 1)
         self.host_watcher = HostWatcher(self.host_scanner, self._reconnect_callback)
+        self.bt_manager = BluetoothManager()
+        self._bt_dispatched = False     # see _bluetooth_handler (nested-command guard)
 
         # holds discovered hosts
         self.hosts = []
@@ -115,6 +145,9 @@ class MainMenu(CommandMenu):
         # start the IPv6 (NDP) spoof thread if an IPv6 gateway was found
         if self.ndp_spoofer.start():
             IO.ok('ipv6 interception active (gateway {}).'.format(self.ndp_spoofer.gateway_ipv6))
+        # start the DHCPv6 spoof listener (answers DHCPv6 DNS requests from
+        # targeted hosts; a no-op on SLAAC-only networks with no DHCPv6 traffic)
+        self.dhcpv6_spoofer.start()
         # start the bandwidth monitor thread
         self.bandwidth_monitor.start()
         # start the host watch thread
@@ -128,11 +161,14 @@ class MainMenu(CommandMenu):
 
         self.arp_spoofer.stop()
         self.ndp_spoofer.stop()
+        self.dhcpv6_spoofer.stop()
         self.bandwidth_monitor.stop()
-        
+
         self.dns_injector.stop()
         if self.mitm_proxy:
             self.mitm_proxy.stop()
+
+        self.bt_manager.stop()
 
         for host in self.hosts:
             self._free_host(host)
@@ -167,11 +203,82 @@ class MainMenu(CommandMenu):
         IO.spacer()
         hosts = self.host_scanner.scan(iprange)
 
+        # free, offline enrichment: vendor (MAC OUI) + preliminary type guess.
+        # Deeper classification (ports + mDNS) is done by the `fingerprint` command.
+        self.fingerprinter.annotate_basic(hosts)
+
         self.hosts_lock.acquire()
         self.hosts = hosts
         self.hosts_lock.release()
 
         IO.ok('{}{}{} hosts discovered.'.format(IO.Fore.LIGHTYELLOW_EX, len(hosts), IO.Style.RESET_ALL))
+
+        # show the hosts straight away so 'scan' alone is enough
+        if hosts:
+            self._print_hosts_table()
+        else:
+            IO.spacer()
+
+    def _fingerprint_handler(self, args):
+        """
+        Handles 'fingerprint' command-line argument
+        Actively classifies hosts (vendor + open ports + mDNS) into device types
+        """
+        hosts = self._get_hosts_by_ids(args.id)
+        if hosts is None or len(hosts) == 0:
+            return
+
+        duration = 3
+        if args.duration is not None:
+            if not args.duration.isdigit():
+                IO.error('invalid duration (seconds).')
+                return
+            duration = int(args.duration)
+
+        scan_ports_enabled = not bool(args.no_ports)
+
+        IO.ok('fingerprinting {}{}{} host(s){}... stand by.'.format(
+            IO.Fore.LIGHTYELLOW_EX, len(hosts), IO.Style.RESET_ALL,
+            ' (ports + mDNS)' if scan_ports_enabled else ' (mDNS only)'))
+
+        # stable, id-ordered output
+        hosts = sorted(hosts, key=lambda h: (self._get_host_id(h) is None, self._get_host_id(h)))
+        results = self.fingerprinter.fingerprint(
+            hosts, scan_ports_enabled=scan_ports_enabled, mdns_duration=duration)
+
+        from evillimiter.networking.fingerprint import short_vendor
+
+        table_data = [[
+            '{}ID{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}IP address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}Device{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}Vendor{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}Open ports{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+        ]]
+
+        for host in hosts:
+            info = results.get(host, {})
+            ports = info.get('ports', [])
+            table_data.append([
+                '{}{}{}'.format(IO.Fore.LIGHTYELLOW_EX, self._get_host_id(host), IO.Style.RESET_ALL),
+                host.ip,
+                '{}{}{}'.format(IO.Fore.LIGHTGREEN_EX, type_label(host.device_type), IO.Style.RESET_ALL),
+                short_vendor(host.vendor) or '-',
+                ', '.join(str(p) for p in ports) if ports else '-',
+            ])
+
+        table = SingleTable(table_data, 'Fingerprint')
+
+        IO.spacer()
+        IO.print(table.table)
+
+        # explain each guess with the signals behind it
+        for host in hosts:
+            reasons = results.get(host, {}).get('reasons', [])
+            if reasons:
+                IO.print('  {}{}{} {}: {}'.format(
+                    IO.Fore.LIGHTYELLOW_EX, self._get_host_id(host), IO.Style.RESET_ALL,
+                    host.ip, ', '.join(reasons)))
         IO.spacer()
 
     def _hosts_handler(self, args):
@@ -179,15 +286,20 @@ class MainMenu(CommandMenu):
         Handles 'hosts' command-line argument
         Displays discovered hosts
         """
+        self._print_hosts_table(force=args.force)
+
+    def _print_hosts_table(self, force=False):
+        """Render the discovered-hosts table (shared by `hosts` and `scan`)."""
         table_data = [[
             '{}ID{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
             '{}IP address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
             '{}MAC address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
             '{}Hostname{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}Device{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
             '{}Status{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
             '{}IPv6{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL)
         ]]
-        
+
         with self.hosts_lock:
             for host in self.hosts:
                 table_data.append([
@@ -195,13 +307,14 @@ class MainMenu(CommandMenu):
                     host.ip,
                     host.mac,
                     host.name,
+                    host.pretty_device(),
                     host.pretty_status(),
                     '\n'.join(host.ipv6) if host.ipv6 else '-'
                 ])
 
         table = SingleTable(table_data, 'Hosts')
 
-        if not args.force and not table.ok:
+        if not force and not table.ok:
             IO.error('table does not fit terminal. resize or decrease font size. you can also force the display (--force).')
             return
 
@@ -654,6 +767,8 @@ class MainMenu(CommandMenu):
                 self.arp_spoofer.add(host)
             self.ndp_spoofer.add(host)
             self.dns_injector.add_target(host)
+            # also push our DNS over DHCPv6 for clients that use it
+            self.dhcpv6_spoofer.add_target(host)
 
             try:
                 _, routable6 = netutils.split_ipv6_addresses(host.ipv6)
@@ -717,7 +832,10 @@ class MainMenu(CommandMenu):
         commands = [
             ('scan (--range [range])', 'scan the network for online hosts; run this first.',
              ['scan', 'scan --range 192.168.0.0/24']),
-            ('hosts (--force)', 'list scanned hosts with IDs, MACs and IPv6 addresses.', []),
+            ('hosts (--force)', 'list scanned hosts with IDs, MACs, device type and IPv6.', []),
+            ('fingerprint [IDs] (--duration s) (--no-ports)',
+             'identify what each host is (phone, TV, console, printer, IoT, ...).',
+             ['fingerprint all', 'fingerprint 2,3']),
             ('limit [IDs] [rate] (--upload|--download)', 'limit host bandwidth (IPv4 and IPv6).',
              ['limit 4 100kbit', 'limit 2,3 1mbit --download', 'limit all 200kbit']),
             ('block [IDs] (--upload|--download)', 'cut a host off the internet (IPv4 and IPv6).',
@@ -725,7 +843,7 @@ class MainMenu(CommandMenu):
             ('redirect [IDs] (--dns d=IP) (--to IP) (--mitm) (--harden) (--lockdown)',
              'redirect or intercept a host (see redirect modes below).',
              ['redirect 2 --dns google.com=66.254.114.41',
-              'redirect 2 --to 66.254.114.41 --harden',
+              'redirect 2 --to pornhub.com',
               'redirect 2 --mitm --harden',
               'redirect 2 --mitm --lockdown']),
             ('free [IDs]', 'remove every limit, block and redirect from a host.',
@@ -754,19 +872,308 @@ class MainMenu(CommandMenu):
             '',
             f'  {Y}--dns d=IP{R}   resolve one domain to an IP for this host (DNS injection);',
             '               everything else resolves normally, forced onto IPv4.',
-            f'  {Y}--to IP{R}      resolve every domain for this host to one IP.',
+            f'  {Y}--to IP|domain{R}  resolve every domain for this host to one target',
+            '               (a domain is resolved to its IP), e.g. --to pornhub.com.',
             f'  {Y}--mitm{R}       intercept the host HTTPS/HTTP: on-the-fly certs from a local',
             '               CA, terminate TLS, relay to the real site, log every request.',
             f'  {Y}--harden{R}     block DoT (853) + known DoH resolver IPs and NXDOMAIN the',
             '               Private Relay / DoH canaries, forcing plain DNS we control.',
             f'  {Y}--lockdown{R}   allow only DNS, DHCP and the redirect target; block the rest.',
             '',
-            f'  {B}note{R}: --mitm intercepts clients that trust our CA (install it from the path',
-            '        printed when it starts) or that do not strictly validate. A strict browser',
-            '        on a pinned/preloaded site still needs the CA installed on the device.',
+            f'{B}MITM CA (certificates){R}',
+            '',
+            '  --mitm runs a local certificate authority. The root CA is created once at',
+            f'  {Y}~/.evillimiter/ca/evillimiter-ca.crt{R} (private key beside it, chmod 600),',
+            '  and a per-host leaf cert is minted on the fly and cached under ca/leaves/.',
+            '  The CA path is also printed when the proxy starts.',
+            '',
+            '  Clients that do not strictly validate are intercepted as-is. To intercept a',
+            '  client that DOES validate, install that root CA on the device (one you',
+            '  control) and mark it trusted:',
+            f'    {Y}macOS{R}    open the .crt, add to a keychain, then Keychain Access: Always Trust',
+            f'    {Y}iOS{R}      install the .crt profile, then General > About > Certificate',
+            '             Trust Settings > enable it',
+            f'    {Y}Android{R}  Settings > Security > Install a certificate > CA certificate',
+            f'    {Y}Windows{R}  import into "Trusted Root Certification Authorities"',
+            '',
+            '  A pinned or HSTS-preloaded app still refuses even with the CA installed —',
+            '  that is a property of TLS, not a limit of the tool.',
             '',
         ]
+
+        bluetooth_commands = [
+            ('bt scan (--duration s)', 'discover nearby Bluetooth LE devices (default 8s).',
+             ['bt scan', 'bt scan --duration 15']),
+            ('bt devices (--force)', 'list devices from the last scan, with IDs.', []),
+            ('bt enum [id|addr] (--read)',
+             'enumerate a device\'s GATT services/characteristics; --read reads readable values.',
+             ['bt enum 0', 'bt enum 2 --read']),
+            ('bt write [id|addr] [char] [value] (--text) (--no-response)',
+             'write a value (hex, or --text for a string) to a characteristic; '
+             'only on devices you are authorised to test.',
+             ['bt write 0 ffe1 01ff', 'bt write 0 ffe1 hello --text']),
+            ('bt info', 'show the local adapter and paired/connected devices (macOS).', []),
+        ]
+
+        out += ['', f'{B}Bluetooth (BLE) auditing{R}  (alias: bluetooth)', '']
+        for cmd, desc, examples in bluetooth_commands:
+            out.append(f'  {Y}{cmd}{R}')
+            out.append(f'      {desc}')
+            for ex in examples:
+                out.append(f'      {G}e.g. {ex}{R}')
+            out.append('')
+
         IO.print('\n'.join(out))
+
+    def _bluetooth_handler(self, args):
+        """
+        Handles a bare 'bluetooth'/'bt' (no subcommand): lists the BLE commands.
+
+        The parser invokes this parent handler after any child subcommand's, so
+        the _bt_dispatched flag (set by every real subcommand) tells a genuine
+        bare invocation from the 'bt info' case, which carries no args either.
+        """
+        if self._bt_dispatched:
+            self._bt_dispatched = False
+            return
+
+        Y = IO.Fore.LIGHTYELLOW_EX
+        R = IO.Style.RESET_ALL
+        B = IO.Style.BRIGHT
+        rows = [
+            ('bt scan (--duration s)', 'discover nearby Bluetooth LE devices'),
+            ('bt devices (--force)', 'list devices from the last scan, with IDs'),
+            ('bt enum [id|addr] (--read)', 'enumerate a device\'s GATT services'),
+            ('bt write [id|addr] [char] [value]', 'write to a characteristic (authorised devices)'),
+            ('bt info', 'local adapter + paired/connected devices (macOS)'),
+        ]
+        lines = ['', '{}Bluetooth commands{}'.format(B, R), '']
+        for cmd, desc in rows:
+            pad = ' ' * max(2, 38 - len(cmd))
+            lines.append('  {Y}{cmd}{R}{pad}{desc}'.format(Y=Y, R=R, cmd=cmd, pad=pad, desc=desc))
+        lines.append('')
+        IO.print('\n'.join(lines))
+
+    def _bt_scan_handler(self, args):
+        self._bt_dispatched = True
+        duration = 8.0
+        if args.duration is not None:
+            try:
+                duration = float(args.duration)
+            except ValueError:
+                IO.error('invalid duration (seconds).')
+                return
+            if duration <= 0 or duration > 300:
+                IO.error('duration must be between 0 and 300 seconds.')
+                return
+
+        IO.ok('scanning for BLE devices for {}{:g}{}s...'.format(
+            IO.Fore.LIGHTYELLOW_EX, duration, IO.Style.RESET_ALL))
+        try:
+            devices = self.bt_manager.scan(duration)
+        except BleakUnavailable as e:
+            IO.error(str(e))
+            return
+        except Exception as e:
+            IO.error('bluetooth scan failed: {}'.format(e))
+            return
+
+        IO.ok('{}{}{} devices discovered.'.format(
+            IO.Fore.LIGHTYELLOW_EX, len(devices), IO.Style.RESET_ALL))
+        if not devices:
+            IO.print('      (nothing advertising, or the OS denied Bluetooth access — '
+                     'grant it in System Settings > Privacy & Security > Bluetooth)')
+            return
+        self._print_bt_devices(force=False)
+
+    def _bt_devices_handler(self, args):
+        self._bt_dispatched = True
+        with self.bt_manager.lock:
+            count = len(self.bt_manager.devices)
+        if count == 0:
+            IO.error('no devices yet. run {}bt scan{} first.'.format(
+                IO.Fore.LIGHTYELLOW_EX, IO.Style.RESET_ALL))
+            return
+        self._print_bt_devices(force=bool(args.force))
+
+    def _bt_enum_handler(self, args):
+        self._bt_dispatched = True
+        address = self._resolve_bt_address(args.id)
+        if address is None:
+            return
+
+        IO.ok('connecting to {}{}{} and enumerating GATT...'.format(
+            IO.Fore.LIGHTYELLOW_EX, address, IO.Style.RESET_ALL))
+        try:
+            result = self.bt_manager.enumerate(address, read=bool(args.read))
+        except BleakUnavailable as e:
+            IO.error(str(e))
+            return
+        except Exception as e:
+            IO.error('enumeration failed: {}'.format(e))
+            return
+
+        if result.get('error'):
+            IO.error('could not enumerate {}: {}'.format(address, result['error']))
+            return
+        self._print_gatt(result)
+
+    def _bt_write_handler(self, args):
+        self._bt_dispatched = True
+        address = self._resolve_bt_address(args.id)
+        if address is None:
+            return
+
+        if args.text:
+            data = args.value.encode('utf-8')
+        else:
+            cleaned = args.value.replace(':', '').replace(' ', '').replace('0x', '')
+            try:
+                data = bytes.fromhex(cleaned)
+            except ValueError:
+                IO.error('invalid hex value. pass hex (e.g. 01ff) or use --text for a string.')
+                return
+
+        IO.ok('writing {}{}{} byte(s) to {}{}{} on {}...'.format(
+            IO.Fore.LIGHTYELLOW_EX, len(data), IO.Style.RESET_ALL,
+            IO.Fore.LIGHTYELLOW_EX, args.char, IO.Style.RESET_ALL, address))
+        try:
+            result = self.bt_manager.write(
+                address, args.char, data, response=not bool(args.no_response))
+        except BleakUnavailable as e:
+            IO.error(str(e))
+            return
+        except Exception as e:
+            IO.error('write failed: {}'.format(e))
+            return
+
+        if result.get('error'):
+            IO.error('write failed: {}'.format(result['error']))
+        else:
+            IO.ok('wrote {} byte(s) to {}.'.format(len(data), args.char))
+
+    def _bt_info_handler(self, args):
+        self._bt_dispatched = True
+        info = self.bt_manager.adapter_info()
+        if info is None:
+            IO.error('local adapter info is only available on macOS (system_profiler).')
+            return
+        self._print_adapter_info(info)
+
+    def _resolve_bt_address(self, identifier):
+        """A numeric id indexes the last scan; anything else is a raw address."""
+        if identifier.isdigit():
+            device = self.bt_manager.get_device(int(identifier))
+            if device is None:
+                IO.error('no device with id {}{}{}. run {}bt scan{} / {}bt devices{}.'.format(
+                    IO.Fore.LIGHTYELLOW_EX, identifier, IO.Style.RESET_ALL,
+                    IO.Fore.LIGHTYELLOW_EX, IO.Style.RESET_ALL,
+                    IO.Fore.LIGHTYELLOW_EX, IO.Style.RESET_ALL))
+                return None
+            return device.address
+        return identifier
+
+    def _print_bt_devices(self, force):
+        table_data = [[
+            '{}ID{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}Address{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}Name{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}RSSI{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}Vendor{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+            '{}Services{}'.format(IO.Style.BRIGHT, IO.Style.RESET_ALL),
+        ]]
+
+        with self.bt_manager.lock:
+            for i, device in enumerate(self.bt_manager.devices):
+                table_data.append([
+                    '{}{}{}'.format(IO.Fore.LIGHTYELLOW_EX, i, IO.Style.RESET_ALL),
+                    device.address,
+                    device.name or '-',
+                    device.pretty_rssi(),
+                    device.vendor_hint() or '-',
+                    str(len(device.services)),
+                ])
+
+        table = SingleTable(table_data, 'Bluetooth devices')
+        if not force and not table.ok:
+            IO.error('table does not fit terminal. resize or decrease font size, '
+                     'or force it (--force).')
+            return
+        IO.spacer()
+        IO.print(table.table)
+        IO.spacer()
+
+    def _print_gatt(self, result):
+        Y = IO.Fore.LIGHTYELLOW_EX
+        G = IO.Fore.LIGHTGREEN_EX
+        R = IO.Style.RESET_ALL
+        B = IO.Style.BRIGHT
+
+        services = result.get('services', [])
+        lines = ['', '{}GATT database for {}{}{}'.format(B, Y, result['address'], R), '']
+        if not services:
+            lines.append('  (no services returned)')
+            lines.append('')
+            IO.print('\n'.join(lines))
+            return
+
+        for service in services:
+            desc = service.get('description') or 'Unknown service'
+            lines.append('  {}{}{}  {}'.format(B, service['uuid'], R, desc))
+            for char in service['characteristics']:
+                props = ','.join(char['properties']) or '-'
+                cdesc = char.get('description') or ''
+                lines.append('    {}{}{}  [{}] {}'.format(G, char['uuid'], R, props, cdesc))
+                if char.get('value') is not None:
+                    lines.append('        value: {}'.format(char['value']))
+            lines.append('')
+        IO.print('\n'.join(lines))
+
+    def _print_adapter_info(self, info):
+        """
+        Pretty-print the macOS 'system_profiler SPBluetoothDataType' payload.
+        The schema shifts between macOS versions, so every lookup is defensive.
+        """
+        Y = IO.Fore.LIGHTYELLOW_EX
+        R = IO.Style.RESET_ALL
+        B = IO.Style.BRIGHT
+
+        try:
+            section = info.get('SPBluetoothDataType', [])
+            root = section[0] if section else {}
+        except Exception:
+            root = {}
+
+        lines = ['', '{}Local Bluetooth{}'.format(B, R), '']
+
+        controller = root.get('controller_properties') or {}
+        if controller:
+            lines.append('  {}address{}   {}'.format(Y, R, controller.get('controller_address', '-')))
+            lines.append('  {}state{}     {}'.format(Y, R, controller.get('controller_state', '-')))
+            lines.append('  {}chipset{}   {}'.format(
+                Y, R, controller.get('controller_chipset', controller.get('controller_vendorID', '-'))))
+            lines.append('')
+
+        def _emit(title, blob):
+            if not blob:
+                return
+            lines.append('  {}{}{}'.format(B, title, R))
+            items = blob if isinstance(blob, list) else [blob]
+            for item in items:
+                if isinstance(item, dict):
+                    for dev_name, props in item.items():
+                        props = props if isinstance(props, dict) else {}
+                        addr = props.get('device_address', '')
+                        lines.append('    {} {}'.format(dev_name, '({})'.format(addr) if addr else ''))
+            lines.append('')
+
+        _emit('Connected', root.get('device_connected'))
+        _emit('Not connected / paired', root.get('device_not_connected'))
+
+        if len(lines) <= 3:
+            lines.append('  (no controller or device details reported)')
+            lines.append('')
+        IO.print('\n'.join(lines))
 
     def _quit_handler(self, args):
         self.interrupt_handler(False)
@@ -794,17 +1201,25 @@ class MainMenu(CommandMenu):
         B = IO.Style.BRIGHT
 
         rows = [
-            ('scan',          'find devices on the network'),
-            ('hosts',         'list what was found, with their IDs'),
-            ('limit 3 1mbit', 'throttle host #3 to 1 mbit/s'),
-            ('block 3',       'cut host #3 off the internet'),
-            ('free 3',        'remove all limits/blocks from host #3'),
-            ('help  or  ?',   'full command reference'),
+            ('scan',              'find devices on the network (do this first)'),
+            ('hosts',             'list what was found, with their IDs + device type'),
+            ('fingerprint all',   'identify device types (phone/TV/console/IoT)'),
+            ('limit 3 1mbit',     'throttle host #3 to 1 mbit/s (up + down)'),
+            ('block 3',           'cut host #3 off the internet'),
+            ('redirect 3 --to pornhub.com', 'point all a host\'s web traffic at one site'),
+            ('redirect 3 --mitm', 'intercept a host\'s HTTPS/HTTP via a local CA'),
+            ('monitor',           'live per-host bandwidth usage'),
+            ('analyze all',       'measure each host\'s traffic for a while'),
+            ('watch add 3',       're-apply rules when a host reconnects'),
+            ('free 3',            'remove every limit/block/redirect from host #3'),
+            ('bt scan',           'discover nearby Bluetooth LE devices'),
+            ('help  or  ?',       'full command reference + redirect modes'),
         ]
         lines = ['{B}quick start:{R}'.format(B=B, R=R)]
         for cmd, desc in rows:
-            pad = ' ' * max(2, 18 - len(cmd))
+            pad = ' ' * max(2, 22 - len(cmd))
             lines.append('  {Y}{cmd}{R}{pad}{desc}'.format(Y=Y, R=R, cmd=cmd, pad=pad, desc=desc))
+
         IO.print('\n'.join(lines))
 
     def _get_hosts_by_ids(self, ids_string):
@@ -921,6 +1336,7 @@ class MainMenu(CommandMenu):
         if host.spoofed:
             self.arp_spoofer.remove(host)
             self.ndp_spoofer.remove(host)
+            self.dhcpv6_spoofer.remove_target(host)
             self.dns_injector.remove_target(host)
             self.limiter.unlimit(host, Direction.BOTH)
             self.bandwidth_monitor.remove(host)

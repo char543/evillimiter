@@ -7,6 +7,11 @@ class Host(object):
         self.mac = mac
         self.name = name
         self.ipv6 = []          # discovered IPv6 addresses for this device
+        self.vendor = ''        # IEEE OUI registrant (from MAC)
+        self.device_type = ''   # best-effort fingerprint guess (phone/tv/...)
+        self.open_ports = []    # signature TCP ports found open
+        self.services = []      # mDNS/Bonjour service types the device answers
+        self.fingerprinted = False
         self.spoofed = False
         self.limited = False
         self.blocked = False
@@ -25,3 +30,12 @@ class Host(object):
             return '{}Blocked{}'.format(IO.Fore.RED, IO.Style.RESET_ALL)
         else:
             return 'Free'
+
+    def pretty_device(self):
+        """Compact 'type / vendor' cell for the hosts table."""
+        from .fingerprint import type_label, short_vendor
+        label = type_label(self.device_type) if self.device_type else ''
+        vendor = short_vendor(self.vendor) if self.vendor else ''
+        if label and vendor:
+            return '{}\n{}'.format(label, vendor)
+        return label or vendor or '-'

@@ -1,5 +1,25 @@
 [ CHANGELOG ]
 
+[ v2.1.0 ]
+
+- Added device fingerprinting (fingerprint <IDs>): classifies hosts into device
+  types (phone, computer, TV/streaming, game console, speaker, printer, camera,
+  IoT, router, NAS, ...) by combining MAC-OUI vendor, hostname, signature TCP
+  ports and mDNS/Bonjour services. scan now also fills a vendor + preliminary
+  type for each host, shown in a new Device column in the hosts table.
+- Added Bluetooth Low Energy auditing: discover nearby devices (bt scan), list
+  them (bt devices), enumerate a device's GATT services/characteristics and
+  optionally read readable values (bt enum [--read]), write to a characteristic
+  (bt write), and show the local adapter plus paired/connected devices (bt info).
+  Uses bleak; bt info needs no extra deps.
+- Added a DHCPv6 spoofer (evillimiter/networking/dhcpv6_spoof.py) alongside the
+  existing ARP/NDP/DNS spoofers: answers DHCPv6 messages from redirected hosts and
+  pushes our address as their DNS server. Scoped by MAC; pushes DNS only (no
+  address assignment); only affects clients that actually use DHCPv6.
+- Expanded the launch quick-start reminder and the in-tool help to cover the full
+  feature set (fingerprint, redirect, monitor, analyze, watch, bluetooth), and
+  expanded the README quick start with an interactive-command reference.
+
 [ v2.0.0 ]
 
 - Added MacOS support
